@@ -126,6 +126,13 @@ void GpsDriver::parseRMC(char* f[], int count) {
     // f[2]: Статус 'A' = валидно, 'V' = предупреждение
     bool valid = (f[2][0] == 'A');
     data.hasFix = valid;
+    if (!valid) {
+        // Фикс потерян: прежняя скорость больше не верна. Без этого пробег шел бы
+        // дальше по последней скорости (в тоннеле, гараже), пока спутники не вернутся.
+        data.speed_kmh = 0.0f;
+        data.moving = false;
+        moveConfirmCount = 0;
+    }
 
     if (valid) {
         data.lastFixMs = millis();

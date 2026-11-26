@@ -11,7 +11,11 @@ TripComputer::TripComputer()
       lastSaveMillis(0),
       lastSavedOdoKm(0.0),
       lastSavedFuelL(0.0),
-      tripTimeAccumSec(0.0f) {
+      tripTimeAccumSec(0.0f),
+      lastDeadTimeUs((float)INJECTOR_DEAD_TIME_US),
+      instPrimed(false),
+      gpsPaused(false),
+      lastGpsMoving(false) {
     memset(&data, 0, sizeof(TripData));
     data.total_odometer_km = 245000.0; // Значение по умолчанию
     data.isLitersPerHour = true;
@@ -109,24 +113,42 @@ void TripComputer::setTotalOdometer(double km) {
 float TripComputer::getFuelRateLitersPerHour() {
     const Ms2Telemetry& ms2 = CanBus.getTelemetry();
 
-    if (!ms2.isOnline || ms2.rpm < 300 || ms2.pw1_us <= INJECTOR_DEAD_TIME_US) {
+    if (!ms2.isOnline || ms2.rpm < 300) {
         return 0.0f;
     }
 
-    // Эффективное время впрыска (за вычетом мертвого времени форсунки)
-    float effectivePwMs = (float)(ms2.pw1_us - INJECTOR_DEAD_TIME_US) / 1000.0f;
+    // Импульс впрыска: среднее двух банков (при Alternating они одинаковые).
+    // Если один банк молчит (0) - берем другой.
+    float pwUs;
+    if (ms2.pw1_us > 0 && ms2.pw2_us > 0) {
+        pwUs = 0.5f * ((float)ms2.pw1_us + (float)ms2.pw2_us);
+    } else {
+        pwUs = (float)((ms2.pw1_us > ms2.pw2_us) ? ms2.pw1_us : ms2.pw2_us);
+    }
 
-    // Скважность открытия форсунок при 1 впрыске на оборот коленвала
-    float dutyCycle = ((float)ms2.rpm * effectivePwMs) / 120000.0f;
-    dutyCycle = constrain(dutyCycle, 0.0f, 0.95f);
+    // Мертвое время форсунки - как в ЭБУ: injOpen при 13.2 В плюс battFac на каждый вольт
+    // ниже 13.2 В (выше - минус). Напряжение - из CAN (группа 3, сообщение 1523).
+    float battV = (ms2.batt_volt >= 8.0f && ms2.batt_volt <= 18.0f) ? ms2.batt_volt : INJECTOR_DEFAULT_BATT_V;
+    float deadUs = (float)INJECTOR_DEAD_TIME_US +
+                   (float)INJECTOR_BATT_FAC_US_PER_V * (INJECTOR_DEAD_REF_V - battV);
+    if (deadUs < 0.0f) deadUs = 0.0f;
+    lastDeadTimeUs = deadUs;
 
-    // Суммарный объем впрыска всех цилиндров (сс/мин)
-    float totalFlowCcMin = dutyCycle * INJECTOR_FLOW_CC_MIN * (float)ENGINE_CYLINDERS;
+    // Полезная часть импульса (форсунка реально открыта), мс
+    float effMs = (pwUs - deadUs) / 1000.0f;
+    if (effMs <= 0.0f) {
+        return 0.0f;
+    }
 
-    // Перевод в литры в час (L/h)
-    float litersPerHour = (totalFlowCcMin * 60.0f / 1000.0f) * FUEL_CALIBRATION_FACTOR;
+    // Доля времени, когда каждая форсунка открыта. Цикл двигателя = 2 оборота коленвала,
+    // т.е. RPM/2 циклов в минуту; за цикл форсунка срабатывает INJ_PULSES_PER_CYCLE раз.
+    // Совпадает с DutyCycle1 в TunerStudio (за вычетом мертвого времени).
+    float duty = (float)ms2.rpm * 0.5f * (float)INJ_PULSES_PER_CYCLE * effMs / 60000.0f;
+    duty = constrain(duty, 0.0f, 1.0f);
 
-    return litersPerHour;
+    // Все форсунки, сс/мин -> л/ч
+    float totalFlowCcMin = duty * INJECTOR_FLOW_CC_MIN * (float)INJECTOR_COUNT;
+    return totalFlowCcMin * 0.06f * FUEL_CALIBRATION_FACTOR;
 }
 
 void TripComputer::update() {
@@ -143,8 +165,26 @@ void TripComputer::update() {
     // Больший интервал - аномалия (например, после сна), такой отрезок пропускаем.
     if (dt <= 0.0f || dt > 5.0f) return;
 
-    // 1. Получаем скорость от GPS
-    data.current_speed_kmh = Gps.getData().speed_kmh;
+    // 1. Скорость от GPS и пауза при потере спутников на ходу.
+    // Если на ходу спутники пропали (или прием стал плохим), пробег, время и топливо не считаем:
+    // иначе литры шли бы без километров и средний расход завышался. На стоянке пропадание
+    // спутников паузу не включает - расход на ХХ считается как обычно.
+    // Пауза снимается, когда GPS снова уверенно видит, что машина едет или стоит.
+    const GpsData& gps = Gps.getData();
+    bool gpsTrusted = gps.hasFix && gps.satellites >= GPS_MIN_SATELLITES && gps.hdop <= GPS_MAX_HDOP;
+    if (!gpsPaused) {
+        if (lastGpsMoving && !gps.moving && !gpsTrusted) {
+            gpsPaused = true;
+            Serial.println("[TRIP] Спутники пропали на ходу: пробег и расход на паузе");
+        }
+    } else if (gpsTrusted && (gps.moving || gps.rawSpeed_kmh < GPS_MOVE_START_KMH)) {
+        gpsPaused = false;
+        Serial.println("[TRIP] GPS снова видит: пробег и расход продолжаются");
+    }
+    lastGpsMoving = gps.moving;
+    data.gps_paused = gpsPaused;
+
+    data.current_speed_kmh = gpsPaused ? 0.0f : gps.speed_kmh;
 
     // 2. Расчет пройденной дистанции (при скорости > 1.8 км/ч отсекаем шум GPS стоянки)
     if (data.current_speed_kmh > 1.8f) {
@@ -162,27 +202,41 @@ void TripComputer::update() {
     }
 
     // 3. Расчет расхода топлива
+    // В демо-режиме (имитация MS2 на столе) топливо в поездку и пики не копим.
+    // На паузе GPS (спутники пропали на ходу) топливо тоже не копим.
+    const bool demo = CanBus.isDemo();
     float fuelRateLh = getFuelRateLitersPerHour();
+    data.fuel_rate_lh = fuelRateLh;
 
-    if (fuelRateLh > 0.05f) {
+    if (fuelRateLh > 0.05f && !demo && !gpsPaused) {
         // Накапливаем общий расход в поездке с двойной точностью
         double deltaFuel = (double)fuelRateLh * ((double)dt / 3600.0);
         data.trip_fuel_liters += deltaFuel;
+    }
 
-        // Мгновенный расход (аутентичная логика BMW OBC)
-        if (data.current_speed_kmh > 3.0f) {
-            // В движении: литры на 100 км
-            data.instant_consumption = (fuelRateLh / data.current_speed_kmh) * 100.0f;
-            data.instant_consumption = constrain(data.instant_consumption, 0.0f, 99.9f);
-            data.isLitersPerHour = false;
-        } else {
-            // На стоянке/холостых: литры в час
-            data.instant_consumption = fuelRateLh;
-            data.isLitersPerHour = true;
-        }
+    // Мгновенный расход (логика BMW OBC): на месте и ползком - л/ч, в движении - л/100 км.
+    // Гистерезис по скорости, чтобы подпись не мигала около порога.
+    bool wasLitersPerHour = data.isLitersPerHour;
+    if (data.isLitersPerHour) {
+        if (data.current_speed_kmh >= FUEL_L100_ON_KMH) data.isLitersPerHour = false;
     } else {
-        data.instant_consumption = 0.0f;
-        data.isLitersPerHour = (data.current_speed_kmh <= 3.0f);
+        if (data.current_speed_kmh < FUEL_L100_OFF_KMH) data.isLitersPerHour = true;
+    }
+
+    float instRaw = fuelRateLh;
+    if (!data.isLitersPerHour) {
+        // Здесь скорость >= FUEL_L100_OFF_KMH, деления на ноль нет
+        instRaw = constrain(fuelRateLh / data.current_speed_kmh * 100.0f, 0.0f, 99.9f);
+    }
+
+    // Сглаживание: CAN дает импульс 20 раз в секунду, GPS скорость - раз в секунду.
+    // При смене единиц - сразу новое значение, без плавного "переезда" от л/ч к л/100 км.
+    if (!instPrimed || data.isLitersPerHour != wasLitersPerHour) {
+        data.instant_consumption = instRaw;
+        instPrimed = true;
+    } else {
+        float k = 1.0f - expf(-dt / FUEL_INST_SMOOTH_S);
+        data.instant_consumption += (instRaw - data.instant_consumption) * k;
     }
 
     // 4. Средний расход за поездку (L / 100 km)
@@ -199,12 +253,15 @@ void TripComputer::update() {
     if (data.current_speed_kmh > peaks.max_speed_kmh) {
         peaks.max_speed_kmh = data.current_speed_kmh;
     }
-    if (!data.isLitersPerHour && data.instant_consumption > peaks.peak_instant_fuel) {
+    // Пик л/100 км - по сглаженному значению и только на ходу: при трогании с места
+    // л/100 км всегда огромные, и пик сразу упирался бы в 99.9
+    if (!demo && !data.isLitersPerHour && data.current_speed_kmh >= FUEL_PEAK_MIN_KMH &&
+        data.instant_consumption > peaks.peak_instant_fuel) {
         peaks.peak_instant_fuel = data.instant_consumption;
     }
 
     const Ms2Telemetry& ms2 = CanBus.getTelemetry();
-    if (ms2.isOnline) {
+    if (ms2.isOnline && !demo) {
         if (ms2.boost_bar > peaks.peak_boost_bar) {
             peaks.peak_boost_bar = ms2.boost_bar;
         }

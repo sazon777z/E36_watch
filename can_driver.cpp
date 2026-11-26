@@ -106,6 +106,7 @@ void CanDriver::updateDemo() {
     telemetry.mat_c = 32.0f + (load ? 6.0f : 0.0f);
     telemetry.batt_volt = 14.1f;
     telemetry.pw1_us = load ? (uint16_t)(4000 + rpm) : 2200;
+    telemetry.pw2_us = telemetry.pw1_us;
     telemetry.speed_kmh = (uint16_t)(rpm / 60.0f);
 
     telemetry.isOnline = true;
@@ -164,6 +165,7 @@ void CanDriver::update() {
         // Обнуляем динамические параметры, чтобы нигде не использовались устаревшие значения
         telemetry.rpm = 0;
         telemetry.pw1_us = 0;
+        telemetry.pw2_us = 0;
         telemetry.tps_pct = 0.0f;
         telemetry.boost_bar = 0.0f;
         telemetry.speed_kmh = 0;
@@ -199,14 +201,19 @@ void CanDriver::parseMs2RealtimeAdv(uint32_t canId, const uint8_t* d, uint8_t le
 
     switch (canId) {
         case 1520: // Группа 0: время работы, впрыск, обороты
+            // PW по CAN - в мкс (0.001 мс) и для MS2 тоже (документ msextra
+            // "CAN realtime data broadcasting format", 2016-02-17). В протоколе TunerStudio
+            // у MS2 шаг другой (0.666 мкс) - к CAN это не относится.
             telemetry.pw1_us = parseUint16BE(d + 2);
+            telemetry.pw2_us = parseUint16BE(d + 4);
             telemetry.rpm = parseUint16BE(d + 6);
             break;
 
         case 1521: // Группа 1: УОЗ, флаги, целевой AFR
             telemetry.advance_deg = (float)parseInt16BE(d) * 0.1f;
             telemetry.engine_flags = d[3];
-            telemetry.afr_target = (float)parseUint16BE(d + 4) * 0.1f;
+            // afrtgt1 - один байт (байт 4), за ним afrtgt2 (байт 5)
+            telemetry.afr_target = (float)d[4] * 0.1f;
             break;
 
         case 1522: // Группа 2: барометр, MAP, MAT, CLT

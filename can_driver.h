@@ -18,7 +18,8 @@ struct Ms2Telemetry {
     float afr;              // Реальная смесь (ШЛЗ лямбда / AFR)
     float afr_target;       // Целевая смесь (Target AFR)
     float advance_deg;      // Угол опережения зажигания (УОЗ, град.)
-    uint16_t pw1_us;        // Время впрыска форсунок (мкс)
+    uint16_t pw1_us;        // Время впрыска банка 1 (мкс, включая мертвое время форсунки)
+    uint16_t pw2_us;        // Время впрыска банка 2 (мкс)
     uint16_t speed_kmh;     // Скорость автомобиля (км/ч, если подключен датчик к MS2)
     uint8_t engine_flags;   // Флаги состояния (cranking, warmup, etc.)
 

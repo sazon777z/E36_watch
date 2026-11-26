@@ -158,7 +158,7 @@ private:
     uintptr_t gaugeAlarmState;
 
     // Экран 6: система
-    CachedLabel infoBle, infoCan, infoGps, infoFw;
+    CachedLabel infoBle, infoCan, infoInj, infoGps, infoFw;
 
     // Сглаженные значения
     SmoothValue sRpm, sBoost, sAfr, sClt, sMat, sTps, sVolt, sAdv, sSpeed, sInst;

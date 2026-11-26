@@ -471,7 +471,7 @@ void UiEngine::createScreenGauge() {
 // ЭКРАН 6: СИСТЕМА
 // -----------------------------------------------------------------------------
 static void makeInfoRow(CachedLabel& value, lv_obj_t* parent, int y, const char* caption) {
-    lv_obj_t* row = makeBox(parent, 8, y, 304, 44, C_SURFACE, 10);
+    lv_obj_t* row = makeBox(parent, 8, y, 304, 36, C_SURFACE, 10);
     lv_obj_t* cap = makeCaption(row, caption);
     lv_obj_align(cap, LV_ALIGN_LEFT_MID, 12, 0);
     value.obj = makeLabel(row, &lv_font_montserrat_14, C_TEXT, "");
@@ -482,10 +482,12 @@ void UiEngine::createScreenSettings() {
     lv_obj_t* s = makeScreen();
     screens[(int)ScreenId::SETTINGS_INFO] = s;
 
-    makeInfoRow(infoCan, s, 28, "CAN MS2");
-    makeInfoRow(infoGps, s, 78, "GPS");
-    makeInfoRow(infoBle, s, 128, "BLE / TS");
-    makeInfoRow(infoFw,  s, 178, "FIRMWARE");
+    // 5 строк по 36 px с шагом 39: последняя кончается на y=218, выше точек страниц (y=231)
+    makeInfoRow(infoCan, s, 26, "CAN MS2");
+    makeInfoRow(infoInj, s, 65, "PW, US");
+    makeInfoRow(infoGps, s, 104, "GPS");
+    makeInfoRow(infoBle, s, 143, "BLE / TS");
+    makeInfoRow(infoFw,  s, 182, "FIRMWARE");
 }
 
 // =============================================================================
@@ -593,7 +595,15 @@ void UiEngine::stepSmoothing(float dt) {
     sMat.step(on ? s.ms2.mat_c : 0.0f, dt, 0.8f);
     sVolt.step(s.batteryVoltage, dt, 0.5f);
     sSpeed.step(tr.current_speed_kmh, dt, 0.25f);
-    sInst.step(tr.instant_consumption, dt, 0.4f);
+    // Расход уже сглажен в Trip (FUEL_INST_SMOOTH_S); здесь только плавность полосы.
+    // При смене единиц (л/ч <-> л/100) - сразу новое значение, без смешивания единиц.
+    static bool lastLph = true;
+    if (tr.isLitersPerHour != lastLph) {
+        lastLph = tr.isLitersPerHour;
+        sInst.snap(tr.instant_consumption);
+    } else {
+        sInst.step(tr.instant_consumption, dt, 0.15f);
+    }
 
     // При появлении/пропадании связи - без "наезда" значений из нуля
     static bool lastOn = false;
@@ -717,7 +727,14 @@ void UiEngine::updateTripScreen() {
     const GpsData& gps = Gps.getData();
 
     tripSpeed.setf("%d", (int)clampI(lroundf(sSpeed.value), 0, 999));
-    tripFix.set(gps.hasFix ? "" : "NO GPS FIX");
+    // Пауза (спутники пропали на ходу): пробег и топливо не считаются - подсвечиваем янтарным
+    static int lastPausedShown = -1;
+    int pausedShown = trip.gps_paused ? 1 : 0;
+    if (pausedShown != lastPausedShown) {
+        lastPausedShown = pausedShown;
+        lv_obj_set_style_text_color(tripFix.obj, pausedShown ? C_ACCENT : C_DIM, 0);
+    }
+    tripFix.set(trip.gps_paused ? "GPS PAUSE" : (gps.hasFix ? "" : "NO GPS FIX"));
 
     tripInst.setf("%.1f", sInst.value);
     tripInstUnit.set(trip.isLitersPerHour ? "L/H" : "L/100");
@@ -963,6 +980,15 @@ void UiEngine::updateSettingsScreen() {
         infoCan.setf("%s  %lu", sens.ms2Online ? "ONLINE" : "OFFLINE",
                      (unsigned long)CanBus.getTelemetry().packetsTotal);
     }
+    // Сырое время впрыска из CAN (мкс) - для сверки с "PW" в TunerStudio (1720 = 1.72 мс),
+    // мертвое время форсунки и текущий расход
+    const Ms2Telemetry& ms2 = CanBus.getTelemetry();
+    if (sens.ms2Online) {
+        infoInj.setf("%u  DT %d  %.2f L/H", (unsigned int)ms2.pw1_us,
+                     (int)lroundf(Trip.getDeadTimeUs()), Trip.getData().fuel_rate_lh);
+    } else {
+        infoInj.set("--");
+    }
     infoGps.setf("%s  %d SAT", gps.hasFix ? "FIX" : "SEARCH", gps.satellites);
     // BLE OTA и состояние моста TunerStudio: OFF / WAIT / ECU / PC / LINK
     const char* bleStr = Ota.isActive() ? "UPDATING" : (BleMgr.isConnected() ? "CONNECTED" : "READY");
@@ -973,6 +999,7 @@ void UiEngine::updateSettingsScreen() {
                 (unsigned int)(ESP.getFreeHeap() / 1024));
 
     lv_obj_align(infoCan.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_align(infoInj.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoGps.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoBle.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoFw.obj, LV_ALIGN_RIGHT_MID, -12, 0);
