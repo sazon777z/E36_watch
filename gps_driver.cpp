@@ -79,6 +79,17 @@ static int parse2(const char* p) {
     return (p[0] - '0') * 10 + (p[1] - '0');
 }
 
+// Координата NMEA (ddmm.mmmm / dddmm.mmmm) -> градусы; degDigits - число цифр градусов (2 или 3)
+static double nmeaToDeg(const char* s, int degDigits) {
+    int deg = 0;
+    for (int i = 0; i < degDigits; i++) {
+        if (!isdigit((unsigned char)s[i])) return 0.0;
+        deg = deg * 10 + (s[i] - '0');
+    }
+    double minutes = atof(s + degDigits);
+    return deg + minutes / 60.0;
+}
+
 void GpsDriver::parseSentence(char* sentence) {
     if (!verifyChecksum(sentence)) return;
 
@@ -136,6 +147,18 @@ void GpsDriver::parseRMC(char* f[], int count) {
 
     if (valid) {
         data.lastFixMs = millis();
+
+        // f[3], f[4]: широта ddmm.mmmm и N/S; f[5], f[6]: долгота dddmm.mmmm и E/W
+        if (strlen(f[3]) >= 4 && strlen(f[5]) >= 5) {
+            double lat = nmeaToDeg(f[3], 2);
+            double lon = nmeaToDeg(f[5], 3);
+            if (f[4][0] == 'S') lat = -lat;
+            if (f[6][0] == 'W') lon = -lon;
+            if (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
+                data.latitude = lat;
+                data.longitude = lon;
+            }
+        }
 
         // f[7]: Скорость в узлах (Knots) -> переводим в км/ч (* 1.852)
         if (strlen(f[7]) > 0) {

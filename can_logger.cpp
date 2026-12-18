@@ -53,7 +53,8 @@ volatile bool simPending = false;
 char simText[48];
 
 // Команды задаче записи
-enum : uint8_t { CMD_REC_START = 1, CMD_REC_STOP, CMD_EVENT, CMD_MARK, CMD_SHUTDOWN };
+// CMD_REC_START: начать с данных за LOG_PREROLL_S до seq; CMD_REC_AUTO: начать ровно с seq
+enum : uint8_t { CMD_REC_START = 1, CMD_REC_STOP, CMD_EVENT, CMD_MARK, CMD_SHUTDOWN, CMD_REC_AUTO };
 struct CmdMsg {
     uint8_t cmd;
     uint32_t seq;
@@ -89,6 +90,16 @@ uint32_t lastMountTryMs = 0;
 uint32_t lastFreeMs = 0;
 uint32_t lostRecords = 0;
 bool writeError = false;
+// После ошибки карты: продолжить в новом файле после переподключения (0 - нет, 1 - запись, 2 - событие)
+uint8_t resumeKind = 0;
+
+// Автозапись по зажиганию (только задача loop): зажигание включено, пока идут пакеты CAN
+bool ignOn = false;
+uint32_t ignOnSinceMs = 0;
+uint32_t ignStartSeq = 0;             // первая запись после включения зажигания
+volatile bool autoRec = false;        // текущая запись включена автоматически
+bool autoSuppressed = false;          // остановили вручную при включенном зажигании
+uint32_t lastAutoTryMs = 0;
 
 struct Marker {
     uint32_t seq;
@@ -266,11 +277,17 @@ void putField(uint8_t* p, uint8_t type, const char* name, const char* units,
 }
 
 bool writeRaw(const uint8_t* p, size_t n) {
-    if (file.write(p, n) != n) {
+    size_t done = file.write(p, n);
+    if (done < n) {
+        // Карта иногда отвечает ошибкой на большой порции: одна повторная попытка остатка
+        vTaskDelay(pdMS_TO_TICKS(20));
+        done += file.write(p + done, n - done);
+    }
+    fileBytes += done;
+    if (done != n) {
         writeError = true;
         return false;
     }
-    fileBytes += n;
     return true;
 }
 
@@ -500,25 +517,33 @@ void handleCmd(const CmdMsg& m) {
     uint32_t head = __atomic_load_n(&headSeq, __ATOMIC_ACQUIRE);
     uint32_t oldest = oldestSeq(head);
     switch (m.cmd) {
-        case CMD_REC_START: {
+        case CMD_REC_START:
+        case CMD_REC_AUTO: {
+            const char* mark = (m.cmd == CMD_REC_AUTO) ? "AUTO START (CAN ON)" : "REC START";
             if (recording) break;
-            if (fileOpen) {             // идет файл события - продолжаем его как ручную запись
+            if (fileOpen) {             // идет файл события - продолжаем его как запись
                 recording = true;
-                addMarker(m.seq, "REC START");
+                addMarker(m.seq, mark);
                 break;
             }
-            uint32_t pre = (uint32_t)LOG_PREROLL_S * LOG_RATE_HZ;
-            uint32_t start = m.seq > pre ? m.seq - pre : 0;
+            uint32_t start = m.seq;
+            if (m.cmd == CMD_REC_START) {
+                uint32_t pre = (uint32_t)LOG_PREROLL_S * LOG_RATE_HZ;
+                start = m.seq > pre ? m.seq - pre : 0;
+            }
             if (start < oldest) start = oldest;
+            if (start > head) start = head;
             if (openFile(false, start)) {
                 recording = true;
-                addMarker(m.seq, "REC START");
+                addMarker(start, mark);
             } else {
                 recWanted = false;
+                autoRec = false;
             }
             break;
         }
         case CMD_REC_STOP:
+            if (resumeKind == 1) resumeKind = 0;   // остановили, пока карта переподключалась
             if (!recording && !fileOpen) break;
             recording = false;
             if (fileOpen) {
@@ -553,6 +578,7 @@ void handleCmd(const CmdMsg& m) {
             break;
         case CMD_SHUTDOWN:
             recording = false;
+            resumeKind = 0;
             if (fileOpen) {
                 while (fileOpen && !writeError && writeSeq < __atomic_load_n(&headSeq, __ATOMIC_ACQUIRE)) {
                     writePending();
@@ -590,19 +616,37 @@ void writerTask(void*) {
                           st.fileOpen ? st.fileName : "нет");
         }
 
+        // Карта снова на месте после ошибки - продолжаем с первой незаписанной записи
+        if (resumeKind && mounted && !fileOpen) {
+            uint32_t head = __atomic_load_n(&headSeq, __ATOMIC_ACQUIRE);
+            uint32_t start = writeSeq;
+            if (start < oldestSeq(head)) start = oldestSeq(head);
+            bool asEvent = (resumeKind == 2);
+            writeError = false;
+            if (openFile(asEvent, start)) {
+                if (asEvent) eventCapture = true;
+                else recording = true;
+                addMarker(start, "RESUMED AFTER SD ERROR");
+                Serial.println("[LOG] Запись продолжена в новом файле после ошибки карты.");
+            } else if (!asEvent) {
+                recWanted = false;
+            }
+            resumeKind = 0;
+        }
+
         if (fileOpen) {
             writePending();
             if (writeError) {
-                Serial.println("[LOG] Ошибка записи на карту: файл закрыт.");
+                Serial.println("[LOG] Ошибка записи на карту: файл закрыт, переподключаю карту.");
+                resumeKind = recording ? 1 : (eventCapture ? 2 : 0);
                 file.close();
                 fileOpen = false;
                 eventCapture = false;
-                recording = false;
-                recWanted = false;
-                setStatus([](LoggerStatus& s) { s.sd = SdState::ERROR; });
+                recording = false;          // recWanted не трогаем: запись продолжится после переподключения
+                setStatus([](LoggerStatus& s) { s.sd = SdState::ERROR; s.sdErrors++; });
                 if (fsUsers == 0) {
                     unmountCard();
-                    lastMountTryMs = millis();  // переподключение через 15 с
+                    lastMountTryMs = millis() - 13000UL;  // переподключение через ~2 с
                 }
             } else if (eventCapture && !recording && (int32_t)(now - eventEndMs) >= 0 &&
                        writeSeq >= __atomic_load_n(&headSeq, __ATOMIC_ACQUIRE)) {
@@ -726,8 +770,9 @@ void CanLogger::onFrame(uint32_t canId, const uint8_t* d, uint8_t len) {
         if (secL + 2 < lastSecL) {
             char t[48];
             if (gap < 5000UL) {
-                // ЭБУ перезапустился почти без паузы - это сбой, а не выключение зажигания
-                snprintf(t, sizeof(t), "ECU RESTART SecL %u->%u gap %.1fs", (unsigned)lastSecL,
+                // ЭБУ запустился заново почти без паузы: сбой или быстрое выкл/вкл зажигания
+                // (отличить нельзя - пауза перезагрузки MS2 бывает и 2-3 с)
+                snprintf(t, sizeof(t), "ECU RESET/KEY CYCLE SecL %u->%u %.1fs", (unsigned)lastSecL,
                          (unsigned)secL, gap / 1000.0f);
                 raiseEvent(true, t);
             } else {
@@ -740,14 +785,66 @@ void CanLogger::onFrame(uint32_t canId, const uint8_t* d, uint8_t len) {
             sendCmd(CMD_MARK, headSeq, t);
         }
     }
+    // Зажигание включено: первая группа 0 после тишины (запоминаем, с какой записи начать лог)
+    if (!ignOn) {
+        ignOn = true;
+        ignOnSinceMs = now;
+        ignStartSeq = headSeq;
+        lastAutoTryMs = 0;
+        Serial.println("[LOG] CAN появился - зажигание включено");
+    }
+
     secLValid = true;
     lastSecL = secL;
     lastG0Ms = now;
     pushRecord(now);
 }
 
+namespace {
+void ignitionOff() {
+    ignOn = false;
+    autoSuppressed = false;   // следующее включение зажигания снова включит автозапись
+    if (autoRec && recWanted) {
+        recWanted = false;
+        sendCmd(CMD_REC_STOP, headSeq, nullptr);
+        Serial.println("[LOG] CAN молчит - зажигание выключено, автозапись остановлена");
+    }
+    autoRec = false;
+}
+}  // namespace
+
+void CanLogger::update() {
+    uint32_t now = millis();
+    // CAN молчит дольше LOG_AUTOSTOP_S - зажигание выключено. Перезагрузка ЭБУ и быстрое
+    // выкл/вкл зажигания короче, файл они не закрывают.
+    if (ignOn && now - lastG0Ms > (uint32_t)LOG_AUTOSTOP_S * 1000UL) {
+        ignitionOff();
+    }
+#if LOG_AUTOSTART
+    // Зажигание включено (CAN идет >= 1 с), записи нет и ее не выключали вручную - включаем.
+    // Лог начинается с первой записи после включения зажигания (она еще в черном ящике),
+    // поэтому ожидание карты (подключается в первые секунды) ничего не теряет. Повтор раз в 2 с.
+    if (ignOn && !recWanted && !autoSuppressed && writerStarted && now - ignOnSinceMs >= 1000UL &&
+        (lastAutoTryMs == 0 || now - lastAutoTryMs > 2000UL)) {
+        lastAutoTryMs = now;
+        if (mounted && st.sd == SdState::READY) {
+            recWanted = true;
+            autoRec = true;
+            sendCmd(CMD_REC_AUTO, ignStartSeq, nullptr);
+            Serial.println("[LOG] Зажигание включено - автозапись");
+        }
+    }
+#endif
+}
+
 bool CanLogger::toggleRecording() {
     recWanted = !recWanted;
+    if (recWanted) {
+        autoRec = false;                // включили вручную - автоостановка не трогает
+    } else {
+        autoRec = false;
+        if (ignOn) autoSuppressed = true;   // до следующего включения зажигания
+    }
     sendCmd(recWanted ? CMD_REC_START : CMD_REC_STOP, headSeq, nullptr);
     Serial.printf("[LOG] Ручная запись: %s\n", recWanted ? "ВКЛ" : "выкл");
     return recWanted;
@@ -765,6 +862,7 @@ void CanLogger::getStatus(LoggerStatus& out) {
     portEXIT_CRITICAL(&stMux);
     // Пока команда не обработана, показываем желаемое состояние
     if (recWanted && !out.fileOpen && out.sd == SdState::READY) out.recording = true;
+    out.autoRec = autoRec && recWanted;
 }
 
 bool CanLogger::isBusy() {

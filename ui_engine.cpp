@@ -26,6 +26,7 @@ UiEngine UI;
 #define C_M_RED       lv_color_hex(0xE11E28)
 #define C_OK          lv_color_hex(0x19D27A)
 #define C_ALARM_BG    lv_color_hex(0xC8141E)
+#define C_LOG_YELLOW  lv_color_hex(0xFFD200)   // плашка «Log»
 
 static const int CONTENT_TOP = 26;     // Под верхней строкой статуса
 static const uint32_t DATA_PERIOD_MS = 33;   // Обновление данных и сглаживания ~30 Гц
@@ -201,6 +202,7 @@ UiEngine::UiEngine()
       gaugeArc(nullptr),
       gaugeArcLast(INT32_MIN),
       gaugeAlarmState(0xFF),
+      logBadge(nullptr),
       logPanel(nullptr),
       logQrBox(nullptr),
       logQr(nullptr),
@@ -302,7 +304,14 @@ void UiEngine::createTopLayer() {
     gpsLbl.obj = makeLabel(top, &lv_font_montserrat_12, C_DIM, LV_SYMBOL_GPS " --");
     lv_obj_align(gpsLbl.obj, LV_ALIGN_TOP_RIGHT, -12, 5);
 
-    recLbl.obj = makeLabel(top, &lv_font_montserrat_12, C_M_RED, "");
+    // Плашка «Log»: желтая, черный текст; видна, пока идет запись лога
+    logBadge = makeBox(top, 0, 4, 30, 16, C_LOG_YELLOW, 4);
+    lv_obj_t* lb = makeLabel(logBadge, &lv_font_montserrat_12, lv_color_hex(0x000000), "Log");
+    lv_obj_center(lb);
+    lv_obj_align_to(logBadge, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -6, 0);
+    lv_obj_add_flag(logBadge, LV_OBJ_FLAG_HIDDEN);
+
+    recLbl.obj = makeLabel(top, &lv_font_montserrat_12, C_ACCENT, "");
     lv_obj_align_to(recLbl.obj, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -8, 0);
 
     // Точки-индикаторы экранов внизу по центру
@@ -515,7 +524,7 @@ void UiEngine::createScreenLog() {
 
     // Подсказка
     lv_obj_t* hint = makeBox(s, 8, 182, 304, 36, C_SURFACE, 10);
-    lv_obj_t* h = makeLabel(hint, &lv_font_montserrat_12, C_DIM, "HOLD: REC ON/OFF      2x CLICK: WI-FI");
+    lv_obj_t* h = makeLabel(hint, &lv_font_montserrat_12, C_DIM, "3x CLICK: LOG ON/OFF      2x: WI-FI");
     lv_obj_set_style_text_letter_space(h, 1, 0);
     lv_obj_center(h);
 
@@ -691,22 +700,24 @@ void UiEngine::updateTopLayer() {
     }
     lv_obj_align(gpsLbl.obj, LV_ALIGN_TOP_RIGHT, -12, 5);
 
-    // Запись лога (красный REC / янтарный EVT) и значок включенного Wi-Fi
+    // Запись лога (желтая плашка «Log»), сохранение события (янтарный EVT) и значок Wi-Fi
     {
         LoggerStatus ls;
         Logger.getStatus(ls);
-        static int lastRecState = -1;
-        int recState = ls.recording ? 2 : (ls.eventFile ? 1 : 0);
-        if (recState != lastRecState) {
-            lastRecState = recState;
-            lv_obj_set_style_text_color(recLbl.obj, recState == 2 ? C_M_RED : (recState == 1 ? C_ACCENT : C_TEXT), 0);
+        static int lastBadge = -1;
+        int badge = ls.recording ? 1 : 0;
+        if (badge != lastBadge) {
+            lastBadge = badge;
+            if (badge) lv_obj_clear_flag(logBadge, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(logBadge, LV_OBJ_FLAG_HIDDEN);
         }
+        lv_obj_align_to(logBadge, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -6, 0);
+        bool evt = ls.eventFile && !ls.recording;
         char rb[24];
         snprintf(rb, sizeof(rb), "%s%s%s", Portal.isActive() ? LV_SYMBOL_WIFI : "",
-                 (Portal.isActive() && recState) ? " " : "",
-                 recState == 2 ? "REC" : (recState == 1 ? "EVT" : ""));
+                 (Portal.isActive() && evt) ? " " : "", evt ? "EVT" : "");
         recLbl.set(rb);
-        lv_obj_align_to(recLbl.obj, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+        lv_obj_align_to(recLbl.obj, badge ? logBadge : gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, badge ? -6 : -8, 0);
     }
 
     // Заголовок экрана
@@ -1110,20 +1121,24 @@ void UiEngine::updateLogScreen() {
     if (ls.fileOpen) {
         unsigned long s = ls.fileSeconds;
         float mb = ls.fileBytes / (1024.0f * 1024.0f);
+        const char* pre = ls.recording ? (ls.autoRec ? "AUTO " : "") : "EVT ";
         if (s >= 3600UL) {
-            logRec.setf("%s%lu:%02lu:%02lu %.1fM", ls.recording ? "" : "EVT ", s / 3600UL, (s / 60UL) % 60UL,
-                        s % 60UL, mb);
+            logRec.setf("%s%lu:%02lu:%02lu %.1fM", pre, s / 3600UL, (s / 60UL) % 60UL, s % 60UL, mb);
         } else {
-            logRec.setf("%s%02lu:%02lu  %.1fM", ls.recording ? "" : "EVT ", s / 60UL, s % 60UL, mb);
+            logRec.setf("%s%02lu:%02lu %.1fM", pre, s / 60UL, s % 60UL, mb);
         }
     } else {
         logRec.set(ls.recording ? "START..." : "OFF");
     }
 
+    // Свободное место; ошибки записи с включения дэшборда - «ERR n» (монитора порта в машине нет)
     switch (ls.sd) {
-        case SdState::READY:   logSd.setf("%.1fG FREE", ls.freeMB / 1024.0f); break;
+        case SdState::READY:
+            if (ls.sdErrors) logSd.setf("%.1fG  ERR %u", ls.freeMB / 1024.0f, (unsigned)ls.sdErrors);
+            else logSd.setf("%.1fG FREE", ls.freeMB / 1024.0f);
+            break;
         case SdState::FULL:    logSd.set("FULL"); break;
-        case SdState::ERROR:   logSd.set("ERROR"); break;
+        case SdState::ERROR:   logSd.setf("ERROR %u", (unsigned)ls.sdErrors); break;
         case SdState::NO_CARD: logSd.set("NO CARD"); break;
         default:               logSd.set("OFF"); break;
     }

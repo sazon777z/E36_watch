@@ -153,6 +153,7 @@ void setup() {
 void loop() {
     // 1. Постоянный неблокирующий прием пакетов CAN-шины MegaSquirt 2 (и запись в лог)
     CanBus.update();
+    Logger.update();   // автозапись при запуске мотора, автоостановка
 
     // 2. Постоянное чтение и парсинг потока NMEA от GPS-модуля
     Gps.update();
@@ -265,6 +266,10 @@ void loop() {
     if (btnAct == ButtonAction::CLICK) {
         Serial.println("[BTN] Одиночный клик -> следующий экран");
         UI.nextScreen();
+    } else if (btnAct == ButtonAction::TRIPLE_CLICK) {
+        // С любого экрана: запись лога вкл/выкл
+        Serial.println("[BTN] Тройной клик -> запись лога вкл/выкл");
+        Logger.toggleRecording();
     } else if (btnAct == ButtonAction::DOUBLE_CLICK) {
         if (UI.getCurrentScreen() == ScreenId::SINGLE_GAUGE) {
             Serial.println("[BTN] Двойной клик -> переключение датчика");

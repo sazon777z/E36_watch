@@ -7,10 +7,9 @@ SensorsManager::SensorsManager()
       lastBtnState(HIGH),
       btnPressTime(0),
       lastReleaseTime(0),
-      pendingClickTime(0),
       btnPressed(false),
       btnHeldSent(false),
-      pendingClick(false),
+      clickCount(0),
       currentAction(ButtonAction::NONE) {
     data.batteryVoltage = 12.6f;
     data.minCrankVoltage = 12.6f;
@@ -109,24 +108,21 @@ void SensorsManager::updateButtonState() {
     int btn = (b14 == LOW || b0 == LOW) ? LOW : HIGH;
     unsigned long now = millis();
 
+    // Серия коротких нажатий: считаем отпускания, решение - после паузы BTN_CLICK_GAP_MS.
+    // Удержание > 1 с - отдельный жест, обнуляет серию.
+    const unsigned long BTN_CLICK_GAP_MS = 350;
+
     // Нажатие кнопки
     if (btn == LOW && lastBtnState == HIGH) {
         btnPressTime = now;
         btnPressed = true;
         btnHeldSent = false;
-
-        // Если ожидался второй клик и пауза между нажатиями <= 350 мс - фиксируем ДВОЙНОЙ КЛИК
-        if (pendingClick && (now - lastReleaseTime <= 350)) {
-            pendingClick = false;
-            currentAction = ButtonAction::DOUBLE_CLICK;
-            Serial.println("[BTN] Зафиксирован ДВОЙНОЙ КЛИК [DOUBLE_CLICK]");
-        }
     }
     // Кнопка удерживается
     else if (btn == LOW && btnPressed) {
         if (!btnHeldSent && (now - btnPressTime >= 1000)) {
             btnHeldSent = true;
-            pendingClick = false;
+            clickCount = 0;
             currentAction = ButtonAction::HOLD;
             Serial.println("[BTN] Кнопка удерживается (>1 сек) [HOLD]");
         }
@@ -135,20 +131,24 @@ void SensorsManager::updateButtonState() {
     else if (btn == HIGH && lastBtnState == LOW) {
         unsigned long duration = now - btnPressTime;
         btnPressed = false;
-
-        if (!btnHeldSent && currentAction != ButtonAction::DOUBLE_CLICK && duration >= 30 && duration < 700) {
-            pendingClick = true;
-            pendingClickTime = now;
+        if (!btnHeldSent && duration >= 30 && duration < 700) {
+            if (clickCount < 3) clickCount++;
             lastReleaseTime = now;
         }
     }
-    // Если кнопка отпущена и второй клик не последовал
-    else if (btn == HIGH && pendingClick) {
-        if (now - pendingClickTime > 280) {
-            pendingClick = false;
+    // Пауза после серии: выдаем ровно один жест
+    else if (btn == HIGH && clickCount > 0 && (now - lastReleaseTime > BTN_CLICK_GAP_MS)) {
+        if (clickCount == 1) {
             currentAction = ButtonAction::CLICK;
             Serial.println("[BTN] Зафиксирован ОДИНОЧНЫЙ КЛИК [CLICK]");
+        } else if (clickCount == 2) {
+            currentAction = ButtonAction::DOUBLE_CLICK;
+            Serial.println("[BTN] Зафиксирован ДВОЙНОЙ КЛИК [DOUBLE_CLICK]");
+        } else {
+            currentAction = ButtonAction::TRIPLE_CLICK;
+            Serial.println("[BTN] Зафиксирован ТРОЙНОЙ КЛИК [TRIPLE_CLICK]");
         }
+        clickCount = 0;
     }
 
     lastBtnState = btn;

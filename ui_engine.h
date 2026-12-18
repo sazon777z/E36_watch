@@ -115,7 +115,8 @@ private:
     CachedLabel ms2Text;
     CachedLabel titleLbl;
     CachedLabel gpsLbl;
-    CachedLabel recLbl;   // «REC» / «EVT» и значок Wi-Fi слева от спутников
+    CachedLabel recLbl;   // значок Wi-Fi и «EVT» (сохраняется событие)
+    lv_obj_t* logBadge;   // желтая плашка «Log» - идет запись лога
     lv_obj_t* pageDots[(int)ScreenId::COUNT - 1];
 
     // Экран 1: часы

@@ -24,10 +24,13 @@ struct SensorData {
     Ms2Telemetry ms2;
 };
 
+// Жест определяется после паузы ~350 мс за последним отпусканием: ровно одно событие
+// (клик, двойной или тройной), поэтому двойной клик больше не дает лишний одиночный.
 enum class ButtonAction {
     NONE = 0,
     CLICK,
     DOUBLE_CLICK,
+    TRIPLE_CLICK,
     HOLD
 };
 
@@ -55,10 +58,9 @@ private:
     int lastBtnState;
     unsigned long btnPressTime;
     unsigned long lastReleaseTime;
-    unsigned long pendingClickTime;
     bool btnPressed;
     bool btnHeldSent;
-    bool pendingClick;
+    uint8_t clickCount;      // коротких нажатий в текущей серии
     ButtonAction currentAction;
 
     void updateButtonState();
