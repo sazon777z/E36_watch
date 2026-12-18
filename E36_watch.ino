@@ -25,6 +25,9 @@
  * КНОПКИ УПРАВЛЕНИЯ:
  *   КНОПКА      -> GPIO 14 (кнопка переключения экранов к GND)
  *   BOOT        -> GPIO 0 (встроенная кнопка платы)
+ *
+ * КАРТА SD (логи ЭБУ, модуль MH-SD Card Module, SPI; выводы - в config.h):
+ *   MOSI -> GPIO 1, SCK -> GPIO 2, MISO -> GPIO 3, CS -> GPIO 4, 5V, GND
  * ============================================================================
  */
 
@@ -39,9 +42,9 @@
 #include "sensors.h"
 #include "warning_manager.h"
 #include "ui_engine.h"
-#include "ble_manager.h"
 #include "power_manager.h"
-#include "ts_bridge.h"
+#include "can_logger.h"
+#include "wifi_portal.h"
 
 #include <esp_system.h>
 
@@ -118,20 +121,21 @@ void setup() {
         UI.showBootSplash(splashMsg);
     }
 
-    // 5. Инициализация часов, сенсоров, одометра/расхода, варнингов, UI и Bluetooth LE
+    // 5. Инициализация часов, сенсоров, одометра/расхода, варнингов и UI
     Time.init();
     Trip.init();
     Sensors.init();
     Warnings.init();
     UI.init();
-    BleMgr.init();
 
-    // 6. Беспроводной мост TunerStudio (USB-хост FT232 ЭБУ + ESP-NOW).
-    // После запуска USB платы занят: монитор порта недоступен (кроме сервисного режима).
-    Serial.printf("[MEM] Free Heap до моста TS: %u bytes\n", (unsigned int)ESP.getFreeHeap());
-    TsBridge.init();
-    Serial.printf("[MEM] Free Heap после моста TS: %u bytes (мост: %s)\n",
-                  (unsigned int)ESP.getFreeHeap(), TsBridge.isRunning() ? "запущен" : "выключен");
+    // 6. Запись логов ЭБУ на microSD (черный ящик в PSRAM) и Wi-Fi для скачивания логов
+    Logger.init();
+    Portal.init();
+
+    // Разбудили кнопкой при выключенном зажигании - сразу экран LOG (скачать логи по Wi-Fi)
+    if (Power.wokeByButton()) {
+        UI.setScreen(ScreenId::DATA_LOG);
+    }
 
     lv_obj_invalidate(lv_scr_act());
     lv_timer_handler();
@@ -147,11 +151,8 @@ void setup() {
 }
 
 void loop() {
-    // 1. Постоянный неблокирующий прием пакетов CAN-шины MegaSquirt 2
+    // 1. Постоянный неблокирующий прием пакетов CAN-шины MegaSquirt 2 (и запись в лог)
     CanBus.update();
-
-    // 1a. Питание FT232 ЭБУ для моста TunerStudio (только пока MS2 на связи)
-    TsBridge.update();
 
     // 2. Постоянное чтение и парсинг потока NMEA от GPS-модуля
     Gps.update();
@@ -159,8 +160,8 @@ void loop() {
     // 3. Расчет одометра и расхода топлива
     Trip.update();
 
-    // 4. Обслуживание Bluetooth Low Energy (только обновление прошивки)
-    BleMgr.update();
+    // 4. Wi-Fi страница: таймаут, перезагрузка после обновления прошивки
+    Portal.update();
 
     unsigned long currentMillis = millis();
 
@@ -182,6 +183,21 @@ void loop() {
             UI.nextGaugeType();
         } else if (c == 'd' || c == 'D') {
             CanBus.setDemo(!CanBus.isDemo());
+        } else if (c == 'l' || c == 'L') {
+            Logger.toggleRecording();
+        } else if (c == 'f' || c == 'F') {
+            Serial.println("[CMD] 'f' -> Проверка карты SD");
+            Logger.checkCardNow();
+        } else if (c == 'w' || c == 'W') {
+            Portal.toggle();
+            if (Portal.isActive()) {
+                Serial.printf("[WIFI] Сеть %s, пароль %s, страница http://192.168.4.1\n",
+                              Portal.ssid(), Portal.password());
+            }
+        } else if (c == 'e' || c == 'E') {
+            // Проверка черного ящика: в демо - как перезагрузка ЭБУ (SecL с нуля)
+            if (CanBus.isDemo()) CanBus.simulateEcuRestart();
+            else Logger.simulateEvent("TEST EVENT (serial 'e')");
         } else if (c == 'c' || c == 'C') {
             UI.captureScreen();
         } else if (c == 'h' || c == 'H') {
@@ -192,6 +208,8 @@ void loop() {
             } else if (UI.getCurrentScreen() == ScreenId::OBC_TRIP_FUEL) {
                 Trip.resetTrip();
                 UI.notifyTripReset();
+            } else if (UI.getCurrentScreen() == ScreenId::DATA_LOG) {
+                Logger.toggleRecording();
             } else {
                 Sensors.resetVoltageExtremes();
             }
@@ -232,7 +250,7 @@ void loop() {
             Serial.println("[CMD] Перезагрузка ESP32 (ESP.restart)...");
             delay(100);
             ESP.restart();
-        } else if (c >= '1' && c <= '6') {
+        } else if (c >= '1' && c <= '7') {
             ScreenId sid = (ScreenId)(c - '0');
             Serial.printf("[CMD] Прямой переход на экран %d\n", (int)sid);
             UI.setScreen(sid);
@@ -248,9 +266,12 @@ void loop() {
         Serial.println("[BTN] Одиночный клик -> следующий экран");
         UI.nextScreen();
     } else if (btnAct == ButtonAction::DOUBLE_CLICK) {
-        Serial.println("[BTN] Двойной клик -> переключение датчика");
         if (UI.getCurrentScreen() == ScreenId::SINGLE_GAUGE) {
+            Serial.println("[BTN] Двойной клик -> переключение датчика");
             UI.nextGaugeType();
+        } else if (UI.getCurrentScreen() == ScreenId::DATA_LOG) {
+            Serial.println("[BTN] Двойной клик -> Wi-Fi вкл/выкл");
+            Portal.toggle();
         }
     } else if (btnAct == ButtonAction::HOLD) {
         Serial.println("[BTN] Удержание кнопки (>1.0 сек)");
@@ -261,6 +282,9 @@ void loop() {
             Serial.println("[BTN] Сброс суточного одометра");
             Trip.resetTrip();
             UI.notifyTripReset();
+        } else if (UI.getCurrentScreen() == ScreenId::DATA_LOG) {
+            Serial.println("[BTN] Запись лога вкл/выкл");
+            Logger.toggleRecording();
         } else {
             Sensors.resetVoltageExtremes();
         }
@@ -275,6 +299,6 @@ void loop() {
     // 7. Глубокий сон при выключенном зажигании (тишина на CAN-шине)
     Power.update();
 
-    // Небольшая уступка квантов времени для FreeRTOS и BLE стека ESP32
+    // Небольшая уступка квантов времени для FreeRTOS
     yield();
 }

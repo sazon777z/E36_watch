@@ -3,9 +3,8 @@
 #include "can_driver.h"
 #include "display_driver.h"
 #include "trip_computer.h"
-#include "ble_manager.h"
-#include "ota_manager.h"
-#include "ts_bridge.h"
+#include "can_logger.h"
+#include "wifi_portal.h"
 
 PowerManager Power;
 
@@ -46,8 +45,9 @@ void PowerManager::update() {
 #if SLEEP_ENABLED
     unsigned long now = millis();
 
-    // Устройство активно, пока идут пакеты CAN, подключен телефон или идет обновление
-    if (CanBus.isConnected() || BleMgr.isConnected() || Ota.isActive()) {
+    // Устройство активно, пока идут пакеты CAN, включен Wi-Fi (скачивание логов, обновление)
+    // или на карту дописывается файл события
+    if (CanBus.isConnected() || Portal.isActive() || Logger.isBusy()) {
         lastActivityMs = now;
         return;
     }
@@ -68,7 +68,8 @@ void PowerManager::enterDeepSleep() {
     Serial.println("[POWER] CAN-шина молчит. Сохранение данных и переход в глубокий сон...");
 
     Trip.saveNow();
-    TsBridge.shutdown();   // снять питание с FT232 ЭБУ
+    Portal.stop();
+    Logger.shutdown();     // дописать и закрыть лог, отключить карту
     CanBus.shutdown();
     Display.sleep();
 

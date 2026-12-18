@@ -19,6 +19,11 @@ public:
     void enterDeepSleep();
 
     bool wokeFromSleep() const { return wakeCause != ESP_SLEEP_WAKEUP_UNDEFINED; }
+    // Разбудили кнопкой (зажигание выключено): скорее всего, нужен экран LOG и Wi-Fi
+    bool wokeByButton() const {
+        return wakeCause == ESP_SLEEP_WAKEUP_EXT1 && (wakePins & (1ULL << PIN_BTN_NEXT)) &&
+               !(wakePins & (1ULL << PIN_CAN_RX));
+    }
     const char* getWakeReasonStr() const;
 
 private:

@@ -1,8 +1,7 @@
 #include "ui_engine.h"
-#include "ble_manager.h"
 #include "can_driver.h"
-#include "ota_manager.h"
-#include "ts_bridge.h"
+#include "can_logger.h"
+#include "wifi_portal.h"
 #include <Preferences.h>
 #include <stdarg.h>
 #include <Fonts/FreeSansBoldOblique12pt7b.h>
@@ -201,7 +200,12 @@ UiEngine::UiEngine()
       shiftFlash(false),
       gaugeArc(nullptr),
       gaugeArcLast(INT32_MIN),
-      gaugeAlarmState(0xFF) {
+      gaugeAlarmState(0xFF),
+      logPanel(nullptr),
+      logQrBox(nullptr),
+      logQr(nullptr),
+      logQrPhase(-2),
+      logQrSwitchMs(0) {
     memset(screens, 0, sizeof(screens));
     memset(pageDots, 0, sizeof(pageDots));
     memset(shiftSeg, 0, sizeof(shiftSeg));
@@ -271,6 +275,7 @@ void UiEngine::init() {
     createScreenMPerf();
     createScreenGauge();
     createScreenSettings();
+    createScreenLog();
     createTopLayer();
 
     currentScreen = ScreenId::CLASSIC_CLOCK;
@@ -296,6 +301,9 @@ void UiEngine::createTopLayer() {
 
     gpsLbl.obj = makeLabel(top, &lv_font_montserrat_12, C_DIM, LV_SYMBOL_GPS " --");
     lv_obj_align(gpsLbl.obj, LV_ALIGN_TOP_RIGHT, -12, 5);
+
+    recLbl.obj = makeLabel(top, &lv_font_montserrat_12, C_M_RED, "");
+    lv_obj_align_to(recLbl.obj, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -8, 0);
 
     // Точки-индикаторы экранов внизу по центру
     const int n = (int)ScreenId::COUNT - 1;
@@ -470,8 +478,9 @@ void UiEngine::createScreenGauge() {
 // -----------------------------------------------------------------------------
 // ЭКРАН 6: СИСТЕМА
 // -----------------------------------------------------------------------------
-static void makeInfoRow(CachedLabel& value, lv_obj_t* parent, int y, const char* caption) {
-    lv_obj_t* row = makeBox(parent, 8, y, 304, 36, C_SURFACE, 10);
+static void makeInfoRow(CachedLabel& value, lv_obj_t* parent, int y, const char* caption,
+                        int x = 8, int w = 304) {
+    lv_obj_t* row = makeBox(parent, x, y, w, 36, C_SURFACE, 10);
     lv_obj_t* cap = makeCaption(row, caption);
     lv_obj_align(cap, LV_ALIGN_LEFT_MID, 12, 0);
     value.obj = makeLabel(row, &lv_font_montserrat_14, C_TEXT, "");
@@ -486,8 +495,46 @@ void UiEngine::createScreenSettings() {
     makeInfoRow(infoCan, s, 26, "CAN MS2");
     makeInfoRow(infoInj, s, 65, "PW, US");
     makeInfoRow(infoGps, s, 104, "GPS");
-    makeInfoRow(infoBle, s, 143, "BLE / TS");
+    makeInfoRow(infoSd,  s, 143, "SD / WI-FI");
     makeInfoRow(infoFw,  s, 182, "FIRMWARE");
+}
+
+// -----------------------------------------------------------------------------
+// ЭКРАН 7: ЛОГИ ЭБУ (microSD) И WI-FI
+// Слева 4 строки состояния, справа QR-код сети/страницы (когда Wi-Fi включен),
+// внизу подсказка по кнопке.
+// -----------------------------------------------------------------------------
+void UiEngine::createScreenLog() {
+    lv_obj_t* s = makeScreen();
+    screens[(int)ScreenId::DATA_LOG] = s;
+
+    makeInfoRow(logRec,  s, 26,  "REC", 8, 192);
+    makeInfoRow(logSd,   s, 65,  "SD", 8, 192);
+    makeInfoRow(logEvt,  s, 104, "ECU", 8, 192);
+    makeInfoRow(logWifi, s, 143, "WI-FI", 8, 192);
+
+    // Подсказка
+    lv_obj_t* hint = makeBox(s, 8, 182, 304, 36, C_SURFACE, 10);
+    lv_obj_t* h = makeLabel(hint, &lv_font_montserrat_12, C_DIM, "HOLD: REC ON/OFF      2x CLICK: WI-FI");
+    lv_obj_set_style_text_letter_space(h, 1, 0);
+    lv_obj_center(h);
+
+    // Правая панель
+    logPanel = makeBox(s, 206, 26, 106, 153, C_SURFACE, 10);
+    logOffText.obj = makeLabel(logPanel, &lv_font_montserrat_14, C_DIM, "WI-FI\nOFF");
+    lv_obj_set_style_text_align(logOffText.obj, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(logOffText.obj);
+
+#if LV_USE_QRCODE
+    logQrBox = makeBox(logPanel, 5, 5, 96, 96, lv_color_hex(0xFFFFFF), 4);
+    logQr = lv_qrcode_create(logQrBox, 88, lv_color_hex(0x000000), lv_color_hex(0xFFFFFF));
+    lv_obj_center(logQr);
+    lv_obj_add_flag(logQrBox, LV_OBJ_FLAG_HIDDEN);
+#endif
+    logQrCap1.obj = makeLabel(logPanel, &lv_font_montserrat_12, C_ACCENT, "");
+    lv_obj_align(logQrCap1.obj, LV_ALIGN_TOP_MID, 0, 106);
+    logQrCap2.obj = makeLabel(logPanel, &lv_font_montserrat_14, C_TEXT, "");
+    lv_obj_align(logQrCap2.obj, LV_ALIGN_TOP_MID, 0, 124);
 }
 
 // =============================================================================
@@ -541,6 +588,7 @@ void UiEngine::setScreen(ScreenId screen) {
         case ScreenId::M_PERFORMANCE:  updateMPerfScreen(); break;
         case ScreenId::SINGLE_GAUGE:   updateGaugeScreen(true); break;
         case ScreenId::SETTINGS_INFO:  updateSettingsScreen(); break;
+        case ScreenId::DATA_LOG:       updateLogScreen(); break;
         default: break;
     }
     updateTopLayer();
@@ -571,6 +619,7 @@ void UiEngine::update() {
             case ScreenId::M_PERFORMANCE:  updateMPerfScreen(); break;
             case ScreenId::SINGLE_GAUGE:   updateGaugeScreen(); break;
             case ScreenId::SETTINGS_INFO:  updateSettingsScreen(); break;
+            case ScreenId::DATA_LOG:       updateLogScreen(); break;
             default: break;
         }
     }
@@ -642,6 +691,24 @@ void UiEngine::updateTopLayer() {
     }
     lv_obj_align(gpsLbl.obj, LV_ALIGN_TOP_RIGHT, -12, 5);
 
+    // Запись лога (красный REC / янтарный EVT) и значок включенного Wi-Fi
+    {
+        LoggerStatus ls;
+        Logger.getStatus(ls);
+        static int lastRecState = -1;
+        int recState = ls.recording ? 2 : (ls.eventFile ? 1 : 0);
+        if (recState != lastRecState) {
+            lastRecState = recState;
+            lv_obj_set_style_text_color(recLbl.obj, recState == 2 ? C_M_RED : (recState == 1 ? C_ACCENT : C_TEXT), 0);
+        }
+        char rb[24];
+        snprintf(rb, sizeof(rb), "%s%s%s", Portal.isActive() ? LV_SYMBOL_WIFI : "",
+                 (Portal.isActive() && recState) ? " " : "",
+                 recState == 2 ? "REC" : (recState == 1 ? "EVT" : ""));
+        recLbl.set(rb);
+        lv_obj_align_to(recLbl.obj, gpsLbl.obj, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+    }
+
     // Заголовок экрана
     static const char* gaugeNames[] = { "BOOST", "WATER", "AFR", "FUEL", "SPEED", "INTAKE", "TACHO" };
     const char* title = "";
@@ -662,6 +729,7 @@ void UiEngine::updateTopLayer() {
             title = buf;
             break;
         case ScreenId::SETTINGS_INFO:  title = "SYSTEM"; break;
+        case ScreenId::DATA_LOG:       title = "LOG"; break;
         default: break;
     }
     titleLbl.set(title);
@@ -976,6 +1044,9 @@ void UiEngine::updateSettingsScreen() {
 
     if (CanBus.isDemo()) {
         infoCan.set("DEMO MODE");
+    } else if (CanBus.getTelemetry().sync_seen && sens.ms2Online) {
+        // Группа 43 включена в ЭБУ: счетчик потерь синхронизации
+        infoCan.setf("ONLINE  SYNC %u", (unsigned)CanBus.getTelemetry().sync_count);
     } else {
         infoCan.setf("%s  %lu", sens.ms2Online ? "ONLINE" : "OFFLINE",
                      (unsigned long)CanBus.getTelemetry().packetsTotal);
@@ -990,19 +1061,134 @@ void UiEngine::updateSettingsScreen() {
         infoInj.set("--");
     }
     infoGps.setf("%s  %d SAT", gps.hasFix ? "FIX" : "SEARCH", gps.satellites);
-    // BLE OTA и состояние моста TunerStudio: OFF / WAIT / ECU / PC / LINK
-    const char* bleStr = Ota.isActive() ? "UPDATING" : (BleMgr.isConnected() ? "CONNECTED" : "READY");
-    infoBle.setf("%s  TS %s", bleStr, TsBridge.statusStr());
+    // Карта и Wi-Fi
+    LoggerStatus ls;
+    Logger.getStatus(ls);
+    const char* sdStr;
+    char sdBuf[16];
+    switch (ls.sd) {
+        case SdState::READY:
+            snprintf(sdBuf, sizeof(sdBuf), "%.1fG", ls.freeMB / 1024.0f);
+            sdStr = sdBuf;
+            break;
+        case SdState::FULL:    sdStr = "FULL"; break;
+        case SdState::ERROR:   sdStr = "ERROR"; break;
+        case SdState::NO_CARD: sdStr = "NO CARD"; break;
+        default:               sdStr = "OFF"; break;
+    }
+    infoSd.setf("%s%s  %s", sdStr, ls.recording ? " REC" : "", Portal.isActive() ? "WIFI ON" : "WIFI OFF");
     unsigned long up = millis() / 1000UL;
-    // Свободная память (кБ): с мостом TunerStudio монитор порта недоступен, смотрим здесь
+    // Свободная внутренняя память (кБ)
     infoFw.setf("v%s  %luh%02lum  %uK", FW_VERSION, up / 3600UL, (up / 60UL) % 60UL,
                 (unsigned int)(ESP.getFreeHeap() / 1024));
 
     lv_obj_align(infoCan.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoInj.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoGps.obj, LV_ALIGN_RIGHT_MID, -12, 0);
-    lv_obj_align(infoBle.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_align(infoSd.obj, LV_ALIGN_RIGHT_MID, -12, 0);
     lv_obj_align(infoFw.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+}
+
+void UiEngine::updateLogScreen() {
+    LoggerStatus ls;
+    Logger.getStatus(ls);
+
+    // Цвет меняем только при смене состояния (каждая установка стиля - перерисовка)
+    static int recColor = -1, evtColor = -1;
+    int rc = ls.recording ? 2 : (ls.fileOpen ? 1 : 0);
+    if (rc != recColor) {
+        recColor = rc;
+        lv_obj_set_style_text_color(logRec.obj, rc == 2 ? C_M_RED : (rc == 1 ? C_ACCENT : C_DIM), 0);
+    }
+    int ec = (ls.ecuRestarts || ls.syncLosses) ? 1 : 0;
+    if (ec != evtColor) {
+        evtColor = ec;
+        lv_obj_set_style_text_color(logEvt.obj, ec ? C_ACCENT : C_TEXT, 0);
+    }
+
+    // REC: время и размер текущего файла
+    if (ls.fileOpen) {
+        unsigned long s = ls.fileSeconds;
+        float mb = ls.fileBytes / (1024.0f * 1024.0f);
+        if (s >= 3600UL) {
+            logRec.setf("%s%lu:%02lu:%02lu %.1fM", ls.recording ? "" : "EVT ", s / 3600UL, (s / 60UL) % 60UL,
+                        s % 60UL, mb);
+        } else {
+            logRec.setf("%s%02lu:%02lu  %.1fM", ls.recording ? "" : "EVT ", s / 60UL, s % 60UL, mb);
+        }
+    } else {
+        logRec.set(ls.recording ? "START..." : "OFF");
+    }
+
+    switch (ls.sd) {
+        case SdState::READY:   logSd.setf("%.1fG FREE", ls.freeMB / 1024.0f); break;
+        case SdState::FULL:    logSd.set("FULL"); break;
+        case SdState::ERROR:   logSd.set("ERROR"); break;
+        case SdState::NO_CARD: logSd.set("NO CARD"); break;
+        default:               logSd.set("OFF"); break;
+    }
+
+    // ECU: перезагрузки и потери синхронизации с включения дэшборда
+    if (ls.group43Seen) {
+        logEvt.setf("RST %u  SYNC %u", (unsigned)ls.ecuRestarts, (unsigned)ls.syncLosses);
+    } else {
+        logEvt.setf("RST %u  SYNC --", (unsigned)ls.ecuRestarts);
+    }
+
+    bool wifi = Portal.isActive();
+    if (!wifi) {
+        logWifi.set("OFF");
+    } else if (Portal.isUpdating()) {
+        logWifi.setf("FW %luK", (unsigned long)(Portal.updateBytes() / 1024));
+    } else {
+        logWifi.setf("ON  %u DEV", (unsigned)Portal.clientCount());
+    }
+
+    // Правая панель: QR сети и QR страницы по очереди (каждые 4 с)
+    int8_t phase = -1;
+    if (wifi) {
+        if (logQrPhase < 0 || millis() - logQrSwitchMs >= 4000UL) {
+            phase = (logQrPhase == 0) ? 1 : 0;
+            logQrSwitchMs = millis();
+        } else {
+            phase = logQrPhase;
+        }
+    }
+    if (phase != logQrPhase) {
+        logQrPhase = phase;
+        if (phase < 0) {
+            if (logQrBox) lv_obj_add_flag(logQrBox, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(logOffText.obj, LV_OBJ_FLAG_HIDDEN);
+            logQrCap1.set("");
+            logQrCap2.set("2x CLICK");
+            lv_obj_align(logOffText.obj, LV_ALIGN_CENTER, 0, -14);
+        } else {
+            lv_obj_add_flag(logOffText.obj, LV_OBJ_FLAG_HIDDEN);
+            char qr[96];
+            if (phase == 0) {
+                snprintf(qr, sizeof(qr), "WIFI:T:WPA;S:%s;P:%s;;", Portal.ssid(), Portal.password());
+                logQrCap1.set("1/2 WI-FI");
+                logQrCap2.set(Portal.password());
+            } else {
+                snprintf(qr, sizeof(qr), "http://192.168.4.1/");
+                logQrCap1.set("2/2 BROWSER");
+                logQrCap2.set("192.168.4.1");
+            }
+#if LV_USE_QRCODE
+            if (logQr) {
+                lv_qrcode_update(logQr, qr, strlen(qr));
+                lv_obj_clear_flag(logQrBox, LV_OBJ_FLAG_HIDDEN);
+            }
+#endif
+        }
+        lv_obj_align(logQrCap1.obj, LV_ALIGN_TOP_MID, 0, 106);
+        lv_obj_align(logQrCap2.obj, LV_ALIGN_TOP_MID, 0, 124);
+    }
+
+    lv_obj_align(logRec.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_align(logSd.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_align(logEvt.obj, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_align(logWifi.obj, LV_ALIGN_RIGHT_MID, -12, 0);
 }
 
 // =============================================================================

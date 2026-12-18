@@ -26,6 +26,7 @@ enum class ScreenId {
     M_PERFORMANCE,       // 4: ///M тахометр с шифт-лайтом
     SINGLE_GAUGE,        // 5: Полноэкранный стрелочный прибор
     SETTINGS_INFO,       // 6: Система
+    DATA_LOG,            // 7: Логи ЭБУ на microSD и Wi-Fi
     COUNT
 };
 
@@ -114,6 +115,7 @@ private:
     CachedLabel ms2Text;
     CachedLabel titleLbl;
     CachedLabel gpsLbl;
+    CachedLabel recLbl;   // «REC» / «EVT» и значок Wi-Fi слева от спутников
     lv_obj_t* pageDots[(int)ScreenId::COUNT - 1];
 
     // Экран 1: часы
@@ -158,7 +160,17 @@ private:
     uintptr_t gaugeAlarmState;
 
     // Экран 6: система
-    CachedLabel infoBle, infoCan, infoInj, infoGps, infoFw;
+    CachedLabel infoSd, infoCan, infoInj, infoGps, infoFw;
+
+    // Экран 7: логи
+    CachedLabel logRec, logSd, logEvt, logWifi;
+    lv_obj_t* logPanel;      // справа: QR-код Wi-Fi или подсказка
+    lv_obj_t* logQrBox;
+    lv_obj_t* logQr;
+    CachedLabel logQrCap1, logQrCap2;
+    CachedLabel logOffText;
+    int8_t logQrPhase;       // 0 - QR сети, 1 - QR страницы, -1 - QR скрыт
+    unsigned long logQrSwitchMs;
 
     // Сглаженные значения
     SmoothValue sRpm, sBoost, sAfr, sClt, sMat, sTps, sVolt, sAdv, sSpeed, sInst;
@@ -171,6 +183,7 @@ private:
     void createScreenMPerf();
     void createScreenGauge();
     void createScreenSettings();
+    void createScreenLog();
 
     // Обновление данных
     void stepSmoothing(float dt);
@@ -181,6 +194,7 @@ private:
     void updateMPerfScreen();
     void updateGaugeScreen(bool force = false);
     void updateSettingsScreen();
+    void updateLogScreen();
 
     void loadGaugeFromNvs();
     void saveGaugeToNvs();

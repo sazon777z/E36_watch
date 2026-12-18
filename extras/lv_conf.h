@@ -664,8 +664,8 @@
 /*GIF decoder library*/
 #define LV_USE_GIF 0
 
-/*QR code library*/
-#define LV_USE_QRCODE 0
+/*QR code library (экран LOG: QR-код сети Wi-Fi и адреса страницы, с версии 2.9.0)*/
+#define LV_USE_QRCODE 1
 
 /*FreeType library*/
 #define LV_USE_FREETYPE 0

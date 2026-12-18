@@ -1,4 +1,5 @@
 #include "can_driver.h"
+#include "can_logger.h"
 
 CanDriver CanBus;
 
@@ -44,6 +45,9 @@ bool CanDriver::init() {
         (gpio_num_t)PIN_CAN_RX,
         TWAI_MODE_NORMAL
     );
+    // По умолчанию очередь всего 5 пакетов: при ~30 группах вещания часть терялась бы,
+    // пока loop() занят отрисовкой экрана
+    g_config.rx_queue_len = CAN_RX_QUEUE_LEN;
     // Допустимо принимать все стандартные сообщения
     twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
     twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
@@ -75,7 +79,43 @@ void CanDriver::shutdown() {
 
 void CanDriver::setDemo(bool on) {
     demoMode = on;
+    demoSecBaseMs = millis();
     Serial.printf("[CAN] Демо-режим %s\n", on ? "ВКЛЮЧЕН (имитация MS2)" : "выключен");
+}
+
+void CanDriver::simulateEcuRestart() {
+    // В демо: счетчик SecL начинается заново, как после перезагрузки ЭБУ
+    demoSecBaseMs = millis();
+    Serial.println("[CAN] Демо: имитация перезагрузки ЭБУ (SecL с нуля)");
+}
+
+static inline void putBe16(uint8_t* p, int32_t v) {
+    p[0] = (uint8_t)((uint16_t)v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+// Демо: те же пакеты вещания, что шлет MS2 (группы 0-3 и 43), чтобы на столе проверить запись логов
+void CanDriver::sendDemoFrames() {
+    const Ms2Telemetry& t = telemetry;
+    uint8_t d[8];
+    uint32_t secs = (millis() - demoSecBaseMs) / 1000UL;
+    auto toF10 = [](float c) { return (int32_t)lroundf((c * 9.0f / 5.0f + 32.0f) * 10.0f); };
+
+    putBe16(d, (int32_t)secs); putBe16(d + 2, t.pw1_us); putBe16(d + 4, t.pw2_us); putBe16(d + 6, t.rpm);
+    Logger.onFrame(MS2_BASE_ID_ADV + 0, d, 8);
+    memset(d, 0, 8);
+    putBe16(d, (int32_t)lroundf(t.advance_deg * 10.0f));
+    d[3] = t.engine_flags;
+    d[4] = (uint8_t)lroundf(t.afr_target * 10.0f);
+    Logger.onFrame(MS2_BASE_ID_ADV + 1, d, 8);
+    putBe16(d, (int32_t)lroundf(t.baro_kpa * 10.0f)); putBe16(d + 2, (int32_t)lroundf(t.map_kpa * 10.0f));
+    putBe16(d + 4, toF10(t.mat_c)); putBe16(d + 6, toF10(t.clt_c));
+    Logger.onFrame(MS2_BASE_ID_ADV + 2, d, 8);
+    putBe16(d, (int32_t)lroundf(t.tps_pct * 10.0f)); putBe16(d + 2, (int32_t)lroundf(t.batt_volt * 10.0f));
+    putBe16(d + 4, (int32_t)lroundf(t.afr * 10.0f)); putBe16(d + 6, (int32_t)lroundf(t.afr * 10.0f));
+    Logger.onFrame(MS2_BASE_ID_ADV + 3, d, 8);
+    memset(d, 0, 8);
+    Logger.onFrame(MS2_BASE_ID_ADV + 43, d, 8);
 }
 
 // Имитация типичного заезда: холостые -> разгон по передачам -> сброс газа (цикл 12 с)
@@ -117,6 +157,11 @@ void CanDriver::updateDemo() {
 void CanDriver::update() {
     if (demoMode) {
         updateDemo();
+        static unsigned long lastDemoFrameMs = 0;
+        if (millis() - lastDemoFrameMs >= 1000UL / LOG_RATE_HZ) {
+            lastDemoFrameMs = millis();
+            sendDemoFrames();
+        }
         return;
     }
     if (!isDriverInstalled) return;
@@ -182,13 +227,11 @@ void CanDriver::parsePacket(const twai_message_t& msg) {
     const uint8_t* d = msg.data;
     uint8_t len = msg.data_length_code;
 
-    // Проверяем диапазон Realtime Broadcasting (1520..1524)
-    if (id >= MS2_BASE_ID_ADV && id <= (MS2_BASE_ID_ADV + 5)) {
+    // Realtime Data Broadcasting: группа N = ID 1520 + N. Все группы - в лог,
+    // группы 0-3 и 43 - еще и на экран. Dash Broadcasting (1512) не используется.
+    if (id >= MS2_BASE_ID_ADV && id <= (MS2_BASE_ID_ADV + MS2_MAX_GROUP)) {
+        Logger.onFrame(id, d, len);
         parseMs2RealtimeAdv(id, d, len);
-    }
-    // Проверяем диапазон Simplified Dash Broadcasting (1512..1514)
-    else if (id >= MS2_BASE_ID_DASH && id <= (MS2_BASE_ID_DASH + 3)) {
-        parseMs2Dash(id, d, len);
     }
 }
 
@@ -233,37 +276,10 @@ void CanDriver::parseMs2RealtimeAdv(uint32_t canId, const uint8_t* d, uint8_t le
             telemetry.afr = (float)parseInt16BE(d + 4) * 0.1f;
             break;
 
-        case 1524: // Группа 4: Детонация, EGT, Скорость
-            telemetry.speed_kmh = (uint16_t)((float)parseUint16BE(d + 4) * 0.1f);
-            break;
-    }
-}
-
-void CanDriver::parseMs2Dash(uint32_t canId, const uint8_t* d, uint8_t len) {
-    if (len < 8) return;
-
-    telemetry.isOnline = true;
-    telemetry.lastPacketMs = millis();
-    telemetry.packetsTotal++;
-
-    switch (canId) {
-        case 1512: // MAP, RPM, CLT, TPS
-            telemetry.map_kpa = (float)parseInt16BE(d) * 0.1f;
-            telemetry.boost_bar = (telemetry.map_kpa - 100.0f) / 100.0f;
-            telemetry.rpm = parseUint16BE(d + 2);
-            telemetry.clt_c = convertMs2Temp(parseInt16BE(d + 4));
-            telemetry.tps_pct = (float)parseInt16BE(d + 6) * 0.1f;
-            break;
-
-        case 1513: // MAT, УОЗ, AFR, Батарея
-            telemetry.mat_c = convertMs2Temp(parseInt16BE(d));
-            telemetry.advance_deg = (float)parseInt16BE(d + 2) * 0.1f;
-            telemetry.afr = (float)parseInt16BE(d + 4) * 0.1f;
-            telemetry.batt_volt = (float)parseInt16BE(d + 6) * 0.1f;
-            break;
-
-        case 1514: // VSS Скорость
-            telemetry.speed_kmh = (uint16_t)((float)parseUint16BE(d) * 0.1f);
+        case 1563: // Группа 43: Lost Sync Count, причина, ошибка тайминга
+            telemetry.sync_count = d[0];
+            telemetry.sync_reason = d[1];
+            telemetry.sync_seen = true;
             break;
     }
 }

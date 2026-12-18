@@ -20,8 +20,11 @@ struct Ms2Telemetry {
     float advance_deg;      // Угол опережения зажигания (УОЗ, град.)
     uint16_t pw1_us;        // Время впрыска банка 1 (мкс, включая мертвое время форсунки)
     uint16_t pw2_us;        // Время впрыска банка 2 (мкс)
-    uint16_t speed_kmh;     // Скорость автомобиля (км/ч, если подключен датчик к MS2)
+    uint16_t speed_kmh;     // Скорость автомобиля (только демо: датчика скорости у MS2 нет)
     uint8_t engine_flags;   // Флаги состояния (cranking, warmup, etc.)
+    uint8_t sync_count;     // Lost Sync Count (группа 43, если включена в ЭБУ)
+    uint8_t sync_reason;    // Lost Sync Reason
+    bool sync_seen;         // группа 43 приходит
 
     // Диагностика связи CAN
     float baro_kpa;         // Атмосферное (барометрическое) давление ЭБУ (кПа)
@@ -42,6 +45,7 @@ public:
     // Демо-режим для стенда: имитация вещания MegaSquirt (команда 'd' в мониторе порта)
     void setDemo(bool on);
     bool isDemo() const { return demoMode; }
+    void simulateEcuRestart();   // демо: SecL с нуля (проверка черного ящика)
 
     const Ms2Telemetry& getTelemetry() const { return telemetry; }
     bool isConnected() const { return telemetry.isOnline; }
@@ -50,12 +54,13 @@ private:
     Ms2Telemetry telemetry;
     bool isDriverInstalled;
     bool demoMode;
+    unsigned long demoSecBaseMs = 0;
 
     void updateDemo();
+    void sendDemoFrames();
 
     void parsePacket(const twai_message_t& msg);
     void parseMs2RealtimeAdv(uint32_t canId, const uint8_t* data, uint8_t len);
-    void parseMs2Dash(uint32_t canId, const uint8_t* data, uint8_t len);
 };
 
 extern CanDriver CanBus;
